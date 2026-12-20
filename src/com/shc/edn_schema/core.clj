@@ -86,15 +86,15 @@
              (not= key :schema/value)
              (not (contains? (set (:identity-keys ctx)) key)))
     (let [existing (get @(:key-types ctx) key)]
-      (when (and existing
-                 (not= existing value-type)
-                 (not= existing :schemaless)
-                 (not= value-type :schemaless))
-        (throw (ex-info "Attribute has conflicting types"
-                        {:key key
-                         :existing-type existing
-                         :new-type value-type})))
-      (swap! (:key-types ctx) assoc key (or existing value-type)))))
+      (if (and existing
+               (not= existing value-type)
+               (not= existing :schemaless)
+               (not= value-type :schemaless))
+        ;; Cross-entity type differences are legitimate in heterogeneous
+        ;; data (e.g., PDF uses the same key with different types in
+        ;; different dictionary types). Widen to schemaless.
+        (swap! (:key-types ctx) assoc key :schemaless)
+        (swap! (:key-types ctx) assoc key (or existing value-type))))))
 
 ;;; Value processing ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -183,24 +183,52 @@
           (range) elements)))
 
 (defn- process-vector
-  "Process a vector value under a key. Dispatch on element type."
+  "Process a vector value under a key. Each element is handled by its
+   own type — scalars get :schema/index + :schema/value, maps become child
+   entities, nested vectors decompose recursively. Heterogeneous vectors
+   are legitimate in PDF (name trees, CID width arrays)."
   [ctx key value]
-  (let [id-keys (:identity-keys ctx)]
-    (if (empty? value)
-      value
-      (let [etype (cond
-                    (every? #(and (map? %) (identity-map? % id-keys)) value) :identity-map
-                    (every? map? value) :map
-                    (every? vector? value) :vector
-                    (every? #(or (scalar? %) (nil? %)) value) :scalar
-                    :else :heterogeneous)]
-        (case etype
-          :identity-map (process-ref-vector ctx key value)
-          :scalar (process-scalar-vector ctx key value)
-          :vector (process-vector-of-vectors ctx key value)
-          :map (process-map-vector ctx key value)
-          :heterogeneous (throw (ex-info "Heterogeneous vector"
-                                         {:key key :value value})))))))
+  (if (empty? value)
+    value
+    (let [id-keys (:identity-keys ctx)]
+      (mapv (fn [idx el]
+              (cond
+                ;; Identity map → add index to the target entity
+                (and (map? el) (identity-map? el id-keys))
+                (do (check-type! ctx key :db.type/ref)
+                    (resolve-tempid ctx el))
+                ;; Scalar → child entity with index + value
+                ;; (nil elements get index only; absent :schema/value = nil)
+                (or (scalar? el) (nil? el))
+                (let [tid (next-tempid! ctx)
+                      entity (cond-> {:db/id tid :schema/index idx}
+                               (some? el) (assoc :schema/value el))]
+                  (add-entity! ctx entity)
+                  (do (check-type! ctx key :db.type/ref)
+                      tid))
+                ;; Nested vector → child entity with recursive decomposition
+                (vector? el)
+                (let [tid (next-tempid! ctx)
+                      refs (process-vector ctx key el)]
+                  (add-entity! ctx {:db/id tid
+                                    :schema/index idx
+                                    key refs})
+                  (check-type! ctx key :db.type/ref)
+                  tid)
+                ;; Non-identity map → child entity with index
+                (map? el)
+                (let [tid (next-tempid! ctx)
+                      processed (into {}
+                                      (map (fn [[k v]]
+                                             [k (process-value ctx k v)]))
+                                      el)]
+                  (add-entity! ctx (merge {:db/id tid
+                                            :schema/index idx}
+                                           processed))
+                  (check-type! ctx key :db.type/ref)
+                  tid)
+                :else el))
+              (range) value))))
 
 (defn- process-nested-map
   "Process a non-identity map value. Creates a child entity.
@@ -306,7 +334,15 @@
    - Same key with different scalar types
    - Heterogeneous vectors (mixed element types)"
   [{:keys [objects]} identity-keys]
-  (let [ctx (new-ctx identity-keys)
+  ;; Normalize: non-map data (COS scalars like names/numbers) wrapped
+  ;; as {:schema/value data} so the walker sees a map
+  (let [objects (into {}
+                      (map (fn [[identity data]]
+                             [identity (if (map? data)
+                                        data
+                                        {:schema/value data})]))
+                      objects)
+        ctx (new-ctx identity-keys)
         index-map (atom {})]
     (doseq [[_identity data] objects
             [_key value] data

@@ -58,16 +58,24 @@
     (is (= 100 (:width (second entities))))
     (is (= :db.type/ref (get-in schema [:config :db/valueType])))))
 
-(deftest type-conflict-throws
-  (is (thrown-with-msg?
-        clojure.lang.ExceptionInfo #"conflicting types"
-        (run {{:id 1} {:foo "hello"}
-             {:id 2} {:foo 42}}))))
+(deftest type-conflict-widens-to-schemaless
+  (let [result (run {{:id 1} {:foo "hello"}
+                     {:id 2} {:foo 42}})
+        schema (:schema result)]
+    (is (= 2 (count (:entities result))))
+    ;; Cross-entity type differences widen to schemaless
+    (is (nil? (get schema :foo)))))
 
-(deftest heterogeneous-vector-throws
-  (is (thrown-with-msg?
-        clojure.lang.ExceptionInfo #"Heterogeneous"
-        (run {{:id 1} {:mixed [1 "hello"]}}))))
+(deftest heterogeneous-vector-decomposes
+  (let [result (run {{:id 1} {:mixed [1 "hello"]}})
+        entities (:entities result)]
+    ;; Mixed vectors are legitimate; decompose into child entities
+    (is (= 3 (count entities)))
+    (let [parent (first entities)]
+      (is (= 2 (count (:mixed parent)))))
+    (let [children (vec (rest entities))]
+      (is (= 1 (get-in children [0 :schema/value])))
+      (is (= "hello" (get-in children [1 :schema/value]))))))
 
 (deftest schema-value-mixed-types-ok
   (let [result (run {{:id 1} {:box [1.0 2.0] :tags ["a" "b"]}})
@@ -80,11 +88,13 @@
     (is (= 1 (count entities)))
     (is (= [] (:empty (first entities))))))
 
-(deftest scalar-then-vector-throws
-  (is (thrown-with-msg?
-        clojure.lang.ExceptionInfo #"conflicting types"
-        (run {{:id 1} {:foo 42}
-             {:id 2} {:foo [1 2 3]}}))))
+(deftest scalar-then-vector-widens-to-schemaless
+  (let [result (run {{:id 1} {:foo 42}
+                     {:id 2} {:foo [1 2 3]}})
+        schema (:schema result)]
+    (is (= 5 (count (:entities result))))
+    ;; Cross-entity scalar-vs-vector widens to schemaless
+    (is (nil? (get schema :foo)))))
 
 (deftest vector-of-vectors
   (let [result (run {{:id 1} {:matrix [[1 2] [3 4]]}})
