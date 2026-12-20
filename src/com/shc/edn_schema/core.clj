@@ -1,24 +1,6 @@
 (ns com.shc.edn-schema.core
-  "Infer a Datalevin-compatible schema and transaction data from arbitrary
-   namespaced EDN. Pure — no database dependency.
-
-   Two invented attributes:
-   - :schema/index — position of a child in any ordered collection
-   - :schema/value — the scalar value when a vector element is a leaf
-
-   Everything else uses names already present in the source data.
-   The original key is the recursive link for nested structures.
-
-   Rules:
-   - Same key with different scalar types → throw
-   - Heterogeneous vector (mixed element types) → throw
-   - :schema/value is always schemaless (generic leaf wrapper)
-   - :schema/index is always :db.type/long
-   - Vectors of identity maps → cardinality-many refs + :schema/index on targets
-   - Vectors of scalars → child entities with :schema/index + :schema/value
-   - Vectors of vectors → recursive decomposition, original key as link
-   - Nested maps without identity → child entities linked by the original key"
-  (:require [clojure.set :as set]))
+  "Pure EDN to schema and transaction data. No database dependency."
+  (:require [com.shc.edn-schema.graph :as graph]))
 
 ;;; Predicates ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -33,31 +15,6 @@
   [value]
   (and (not (coll? value))
        (not (nil? value))))
-
-(defn- type-of-value
-  "The Datalevin type keyword for a scalar value, or nil."
-  [value]
-  (cond
-    (nil? value) nil
-    (integer? value) :db.type/long
-    (float? value) :db.type/double
-    (string? value) :db.type/string
-    (boolean? value) :db.type/boolean
-    (keyword? value) :db.type/keyword
-    (symbol? value) :db.type/symbol
-    :else :schemaless))
-
-(defn- check-scalar-types
-  "All elements must have the same scalar type. Throw if not."
-  [elements key]
-  (let [types (distinct (map type-of-value elements))
-        concrete (remove nil? types)]
-    (when (and (> (count concrete) 1)
-               (not (some #{:schemaless} concrete))
-               (not= (count (distinct concrete)) 1))
-      (throw (ex-info "Heterogeneous vector: elements have different types"
-                      {:key key
-                       :types concrete})))))
 
 ;;; Context ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -91,7 +48,7 @@
                (not= existing :schemaless)
                (not= value-type :schemaless))
         ;; Cross-entity type differences are legitimate in heterogeneous
-        ;; data (e.g., PDF uses the same key with different types in
+        ;; data (e.g., data uses the same key with different types in
         ;; different dictionary types). Widen to schemaless.
         (swap! (:key-types ctx) assoc key :schemaless)
         (swap! (:key-types ctx) assoc key (or existing value-type))))))
@@ -108,85 +65,11 @@
         (swap! (:tempid-map ctx) assoc identity-map tid)
         tid)))
 
-(defn- process-scalar-vector
-  "Decompose a vector of scalars into child entities.
-   Each child gets :schema/index and :schema/value.
-   Returns a vector of tempids for the parent."
-  [ctx key elements]
-  (check-type! ctx key :db.type/ref)
-  (check-scalar-types elements key)
-  (mapv (fn [idx scalar]
-          (let [tid (next-tempid! ctx)]
-            (add-entity! ctx {:db/id tid
-                              :schema/index idx
-                              :schema/value scalar})
-            tid))
-        (range) elements))
-
-(defn- process-ref-vector
-  "Process a vector of identity maps. Add :schema/index to targets.
-   Returns vector of tempids."
-  [ctx key elements]
-  (check-type! ctx key :db.type/ref)
-  (mapv #(resolve-tempid ctx %) elements))
-
-(defn- process-map-vector
-  "Process a vector of non-identity maps. Each becomes a child entity
-   with :schema/index added. Returns vector of tempids."
-  [ctx key elements]
-  (check-type! ctx key :db.type/ref)
-  (mapv (fn [idx m]
-          (let [tid (next-tempid! ctx)
-                processed (into {}
-                                 (map (fn [[k v]]
-                                        [k (process-value ctx k v)]))
-                                 m)]
-            (add-entity! ctx (merge {:db/id tid :schema/index idx}
-                                     processed))
-            tid))
-        (range) elements))
-
-(defn- process-vector-of-vectors
-  "Recursively decompose a vector of vectors. Original key is the link."
-  [ctx key elements]
-  (check-type! ctx key :db.type/ref)
-  (let [id-keys (:identity-keys ctx)]
-    (mapv (fn [idx inner-vec]
-            (let [tid (next-tempid! ctx)
-                  inner-type (cond
-                               (every? #(and (map? %) (identity-map? % id-keys)) inner-vec) :identity-map
-                               (every? map? inner-vec) :map
-                               (every? vector? inner-vec) :vector
-                               (every? #(or (scalar? %) (nil? %)) inner-vec) :scalar
-                               :else :heterogeneous)]
-              (case inner-type
-                :scalar (let [refs (process-scalar-vector ctx key inner-vec)]
-                          (add-entity! ctx {:db/id tid
-                                            :schema/index idx
-                                            key refs}))
-                :identity-map (let [refs (process-ref-vector ctx key inner-vec)]
-                                (add-entity! ctx {:db/id tid
-                                                  :schema/index idx
-                                                  key refs}))
-                :vector (let [refs (process-vector-of-vectors ctx key inner-vec)]
-                          (add-entity! ctx {:db/id tid
-                                            :schema/index idx
-                                            key refs}))
-                :map (let [refs (process-map-vector ctx key inner-vec)]
-                       (add-entity! ctx {:db/id tid
-                                         :schema/index idx
-                                         key refs}))
-                :heterogeneous (throw (ex-info "Heterogeneous vector"
-                                               {:key key :elements elements}))
-                nil (add-entity! ctx {:db/id tid :schema/index idx :key []}))
-              tid))
-          (range) elements)))
-
 (defn- process-vector
   "Process a vector value under a key. Each element is handled by its
    own type — scalars get :schema/index + :schema/value, maps become child
    entities, nested vectors decompose recursively. Heterogeneous vectors
-   are legitimate in PDF (name trees, CID width arrays)."
+   are supported."
   [ctx key value]
   (if (empty? value)
     value
@@ -257,7 +140,7 @@
     (map? value)
     (process-nested-map ctx key value)
     :else
-    (do (check-type! ctx key (type-of-value value))
+    (do (check-type! ctx key (graph/type-of-value value))
         value)))
 
 ;;; Entity processing ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -323,18 +206,18 @@
 
 ;;; Main entry point ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-(defn prepare
+(defn- prepare-objects
   "Walk EDN data and return {:schema ... :entities ...} ready for any
    Datalog store. Pure — no database dependency.
 
    walker-output: {:objects {identity-map data-map}}
    identity-keys: keywords forming entity identity
 
-   Throws on:
-   - Same key with different scalar types
-   - Heterogeneous vectors (mixed element types)"
+   Heterogeneous data (same key, different types; mixed vectors) is
+   legitimate and handled: types widen to schemaless, vectors decompose
+   per-element."
   [{:keys [objects]} identity-keys]
-  ;; Normalize: non-map data (COS scalars like names/numbers) wrapped
+  ;; Normalize: non-map data (scalars) wrapped
   ;; as {:schema/value data} so the walker sees a map
   (let [objects (into {}
                       (map (fn [[identity data]]
@@ -359,3 +242,19 @@
                            identity-keys
                            @(:key-types ctx))
      :entities @(:entities ctx)}))
+
+(defn prepare
+  "Prepare arbitrary EDN as {:schema ... :tx-data ...}. Options:
+   :datom constructs bulk facts from three arguments, returning :datoms.
+   :reference? identifies collections representing paths to shared nodes.
+   A sequence of identity keys retains the original object-map API."
+  ([data] (graph/prepare data {}))
+  ([data options]
+   (if (map? options)
+     (graph/prepare data options)
+     (prepare-objects data options))))
+
+(defn read-tree
+  "Read a graph from triples and the entity id of its root."
+  [schema triples root]
+  (graph/read-tree schema triples root))
