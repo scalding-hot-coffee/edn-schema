@@ -52,3 +52,30 @@ supplied facts, so use queries for individual fields.
 
 The original `(schema/prepare {:objects objects} identity-keys)` API still
 returns `:schema` and `:entities` for callers with explicit identity maps.
+
+## Linking named entities
+
+Use `:identity-key` to index keyword identifiers within one complete input.
+List only fields that refer to those entities in `:reference-attributes`.
+Other keyword values remain data even when they happen to equal an identifier.
+
+```clojure
+(def catalog [{:db/ident :product/apple :product/name "Apple"}
+              {:basket/items #{:product/apple}}])
+(def linked (schema/prepare catalog
+              {:identity-key :db/ident
+               :reference-attributes #{:basket/items}}))
+```
+
+A keyword links to one entity. A set links to many, including the empty set.
+Forward references, self references and cycles are allowed. The identity
+attribute gets a unique-value constraint. Missing targets, duplicate identities,
+mixed cardinalities and invalid keys throw before transaction. Supply definitions
+in the same input as their references. Use fresh storage for a complete snapshot.
+This option does not implement incremental upserts.
+
+Use maps with ordinary keyword keys for entities. The selected identity key can
+also be `:db/ident`. Other reserved keys are still reserved. Keep ordered data
+in vectors outside the declared reference attributes. `read-tree` restores
+keyword links without traversing cycles. Both transaction and bulk modes support
+these options. Without them, the ordinary arbitrary-EDN behavior is unchanged.

@@ -247,6 +247,8 @@
   "Prepare arbitrary EDN as {:schema ... :tx-data ...}. Options:
    :datom constructs bulk facts from three arguments, returning :datoms.
    :reference? identifies collections representing paths to shared nodes.
+   :identity-key opts into unique keyword identities, including :db/ident.
+   :reference-attributes names a set of direct keyword or keyword-set links.
    A sequence of identity keys retains the original object-map API."
   ([data] (graph/prepare data {}))
   ([data options]

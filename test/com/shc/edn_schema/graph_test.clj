@@ -35,3 +35,35 @@
       (is (contains? (set datoms) [alias :schema/index 0]))))
   (is (thrown? clojure.lang.ExceptionInfo
                (schema/prepare {:link '(:missing)} {:reference? list?}))))
+
+(deftest identity-links
+  (let [tree [{:db/ident :item/a :next :item/b :options #{:item/a :item/b}
+               :label :item/b :ordered [:item/b :item/b]}
+              {:db/ident :item/b :next :item/a :options #{}}
+              {:next nil :levels (sorted-map 1 "first" 2 "last")}]
+        options {:identity-key :db/ident :reference-attributes #{:next :options}}
+        {:keys [schema tx-data]} (schema/prepare tree options)
+        triples (map rest tx-data)
+        named (into {} (for [[e a v] triples :when (= a :db/ident)] [v e]))]
+    (is (nil? (:db/ident (:schema (schema/prepare tree)))))
+    (is (= :db.unique/value (get-in schema [:db/ident :db/unique])))
+    (is (= :db.type/ref (get-in schema [:next :db/valueType])))
+    (is (= :db.cardinality/many (get-in schema [:options :db/cardinality])))
+    (is (= 2 (count named)))
+    (is (contains? (set triples) [(named :item/a) :next (named :item/b)]))
+    (is (contains? (set triples) [(named :item/a) :label :item/b]))
+    (is (= tree (schema/read-tree schema (reverse triples) -1)))
+    (let [{:keys [schema datoms]} (schema/prepare tree (assoc options :datom vector))]
+      (is (= tree (schema/read-tree schema (reverse datoms) 1))))
+    (doseq [bad [[{:db/ident :a} {:db/ident :a}]
+                 {:db/ident "a"} {:db/ident nil} {:db/ident :a :db/id 5} {:next :missing}
+                 {:options #{:missing}} {:options [:a :a]} {:next false}
+                 [{:db/ident :a :next :a} {:next #{:a}}]]]
+      (is (thrown? clojure.lang.ExceptionInfo (schema/prepare bad options))))
+    (is (thrown? clojure.lang.ExceptionInfo (schema/prepare tree (dissoc options :identity-key))))
+    (is (thrown? clojure.lang.ExceptionInfo (schema/prepare tree {:identity-key :db/id}))))
+  (let [tree {:id :root :link :nested :child {:id :nested :back '()}}
+        {:keys [schema datoms]} (schema/prepare tree {:identity-key :id
+                                                      :reference-attributes #{:link}
+                                                      :reference? list? :datom vector})]
+    (is (= tree (schema/read-tree schema datoms 1)))))
