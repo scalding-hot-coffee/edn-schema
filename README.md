@@ -70,7 +70,7 @@ Other keyword values remain data even when they happen to equal an identifier.
 A keyword links to one entity. A set links to many, including the empty set.
 Forward references, self references and cycles are allowed. The identity
 attribute gets a unique-value constraint. Missing targets, duplicate identities,
-mixed cardinalities and invalid keys throw before transaction. Supply definitions
+mixed cardinalities and invalid keys throw before transaction. By default, supply definitions
 in the same input as their references. Use fresh storage for a complete snapshot.
 This option does not implement incremental upserts.
 
@@ -79,3 +79,48 @@ also be `:db/ident`. Other reserved keys are still reserved. Keep ordered data
 in vectors outside the declared reference attributes. `read-tree` restores
 keyword links without traversing cycles. Both transaction and bulk modes support
 these options. Without them, the ordinary arbitrary-EDN behavior is unchanged.
+
+## References across transactions
+
+Use two passes for batches that can refer to each other. Supply a unique
+identity attribute in the database before writing the first batch. Reject
+duplicate owners across batches before asserting their identity, including
+when the store would otherwise upsert. The library checks duplicates inside
+each batch. Use the same options and unchanged data in both passes.
+
+```clojure
+(def opts {:identity-key :db/ident :reference-attributes #{:next}})
+(def a [{:db/ident :entry/a :next :entry/b}])
+(def b [{:db/ident :entry/b :next :entry/a}])
+
+(def first-batch (schema/prepare-identities a opts))
+(def second-batch (schema/prepare-identities b opts (:inference first-batch)))
+;; Transact each batch's :tx-data separately, then install the final :schema.
+(def inference (:inference second-batch))
+(:tx-data (schema/prepare-content a opts inference))
+(:tx-data (schema/prepare-content b opts inference))
+```
+
+Each first-pass call returns only the current identity assertions, a
+cumulative schema and an inference summary. Retain only the summary between
+batches. This preserves conflicts and cardinalities across batches even
+when a field first appears as a scalar and later requires a reference.
+In the second pass, use the same final summary for every batch. Transact
+each result independently. The database resolves lookup refs for named
+subjects, containment edges and declared links. Other entities use local
+tempids. The caller owns transaction boundaries and recovery.
+
+For a new record that refers only to previously stored definitions,
+`prepare-content` also works on its own.
+
+```clojure
+(schema/prepare-content {:basket/items #{:product/apple}}
+                        {:identity-key :db/ident
+                         :reference-attributes #{:basket/items}})
+```
+
+This emits a reference to `[:db/ident :product/apple]`. A missing target
+fails at transaction time. Include referenced identity facts when calling
+`read-tree`. Use ordinary `prepare` for a self-contained graph, strict
+missing-target checks before transaction, or a fresh bulk load. Splitting
+a graph does not make replaying anonymous children idempotent.

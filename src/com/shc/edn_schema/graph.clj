@@ -31,13 +31,13 @@
   (and (map? x)
        (every? #(or (attribute? %) (and identity-key (= % identity-key))) (keys x))))
 
-(defn- inspect-tree [tree reference? identity-key reference-attributes]
+(defn- inspect-tree [tree reference? identity-key reference-attributes prior names]
   ;; Keep one inferred type per attribute. Reference wins over scalar,
   ;; since a scalar can be boxed on a mixed attribute.
-  (let [types (java.util.HashMap.)
-        many (java.util.HashSet.)
+  (let [types (java.util.HashMap. ^java.util.Map (:types prior {}))
+        many (java.util.HashSet. ^java.util.Collection (:many prior #{}))
         targets (java.util.HashMap.)
-        shapes (java.util.HashMap.)]
+        shapes (java.util.HashMap. ^java.util.Map (:shapes prior {}))]
     (letfn [(scan [v]
               (cond
                 (reference? v)
@@ -46,24 +46,29 @@
                     (throw (ex-info "Dangling reference" {:path v})))
                   (.putIfAbsent targets (vec v) (inc (.size targets))))
                 (attribute-map? v identity-key)
-                (doseq [[k x] v :when (some? x)]
-                  (if (contains? reference-attributes k)
-                    (let [shape (cond (keyword? x) :one
-                                      (and (set? x) (every? keyword? x)) :many
-                                      :else (throw (ex-info "Expected a keyword or set of keywords"
-                                                            {:attribute k :value x})))
-                          previous (.put shapes k shape)]
-                      (when (and previous (not= shape previous))
-                        (throw (ex-info "Inconsistent reference cardinality" {:attribute k})))
-                      (.put types k :db.type/ref)
-                      (when (= :many shape) (.add many k)))
-                    (let [t (if (coll? x) :db.type/ref (type-of-value x))
-                          prev (.get types k)]
-                      (.put types k (cond (or (= prev :db.type/ref) (= t :db.type/ref)) :db.type/ref
-                                          (and prev (not= prev t)) :schemaless
-                                          :else t))
-                      (when (vector? x) (.add many k))
-                      (when (coll? x) (scan x)))))
+                (do
+                  (when (and names (contains? v identity-key))
+                    (let [id (get v identity-key)]
+                      (when-not (and (keyword? id) (.add ^java.util.Set names id))
+                        (throw (ex-info "Invalid or duplicate identity" {:key id})))))
+                  (doseq [[k x] v :when (some? x)]
+                    (if (contains? reference-attributes k)
+                      (let [shape (cond (keyword? x) :one
+                                        (and (set? x) (every? keyword? x)) :many
+                                        :else (throw (ex-info "Expected a keyword or set of keywords"
+                                                              {:attribute k :value x})))
+                            previous (.put shapes k shape)]
+                        (when (and previous (not= shape previous))
+                          (throw (ex-info "Inconsistent reference cardinality" {:attribute k})))
+                        (.put types k :db.type/ref)
+                        (when (= :many shape) (.add many k)))
+                      (let [t (if (coll? x) :db.type/ref (type-of-value x))
+                            prev (.get types k)]
+                        (.put types k (cond (or (= prev :db.type/ref) (= t :db.type/ref)) :db.type/ref
+                                            (and prev (not= prev t)) :schemaless
+                                            :else t))
+                        (when (vector? x) (.add many k))
+                        (when (coll? x) (scan x))))))
                 (and identity-key (map? v) (some #{identity-key} (keys v)))
                 (throw (ex-info "Identity map contains reserved or non-keyword fields"
                                 {:key (get v identity-key)}))
@@ -71,6 +76,7 @@
       (.put targets [] 1)
       (scan tree)
       {:targets targets
+       :inference (when names {:types (into {} types) :many (set many) :shapes (into {} shapes)})
        :schema (into (assoc structure :schema/index {:db/valueType :db.type/long})
                      (for [[a t] types :when (not= t :schemaless)]
                        [a (cond-> {:db/valueType t}
@@ -80,23 +86,42 @@
 (defn- ref-attrs [schema]
   (into #{} (keep (fn [[a s]] (when (= :db.type/ref (:db/valueType s)) a))) schema))
 
-(defn prepare
-  "Use negative tempids for transactions, positive ids for fresh bulk loads."
-  [tree {:keys [reference? datom identity-key reference-attributes]
-         :or {reference? (constantly false) reference-attributes #{}}}]
+(defn- check-options [{:keys [identity-key reference-attributes datom]
+                       :or {reference-attributes #{}}} split?]
+  (when (and split? (or datom (nil? identity-key)))
+    (throw (ex-info "Two-pass preparation requires an identity key and transaction mode" {})))
   (when-not (and (set? reference-attributes)
                  (or (and (nil? identity-key) (empty? reference-attributes))
                      (and (or (= :db/ident identity-key) (attribute? identity-key))
                           (not (contains? reference-attributes identity-key))
                           (every? attribute? reference-attributes))))
     (throw (ex-info "Invalid identity or reference attributes" {:identity-key identity-key
-                                                               :reference-attributes reference-attributes})))
+                                                                :reference-attributes reference-attributes}))))
+
+(defn prepare-identities [tree {:keys [reference? identity-key reference-attributes]
+                                :or {reference? (constantly false) reference-attributes #{}}
+                                :as options} prior]
+  (check-options options true)
+  (let [names (java.util.LinkedHashSet.)
+        {:keys [schema inference]} (inspect-tree tree reference? identity-key reference-attributes prior names)]
+    {:schema (assoc schema :schema/identity {:db/valueType :db.type/keyword}
+                           :schema/lookup (:schema/reference structure))
+     :inference inference
+     :tx-data (mapv (fn [i key] [:db/add (- i) identity-key key]) (iterate inc 1) names)}))
+
+(defn prepare
+  "Use negative tempids for transactions, positive ids for fresh bulk loads."
+  [tree {:keys [reference? datom identity-key reference-attributes]
+         :or {reference? (constantly false) reference-attributes #{}} :as options}
+   & [content? prior]]
+  (check-options options content?)
   (let [{:keys [^java.util.HashMap targets schema]}
-        (inspect-tree tree reference? identity-key reference-attributes)
+        (inspect-tree tree reference? identity-key reference-attributes prior nil)
         schema (cond-> schema
                  identity-key (assoc :schema/identity {:db/valueType :db.type/keyword}
                                      :schema/lookup (:schema/reference structure)))
         identities (java.util.HashMap.)
+        named (java.util.HashMap.)
         pending (java.util.ArrayList.)
         refs (ref-attrs schema)
         facts (java.util.ArrayList.)
@@ -112,6 +137,7 @@
                 (let [key (get node identity-key)]
                   (when-not (keyword? key)
                     (throw (ex-info "Identity must be a keyword" {:key key :path path})))
+                  (when content? (.put named (- e) [identity-key key]))
                   (when (.put identities key e)
                     (throw (ex-info "Duplicate identity" {:key key :path path})))))
               (doseq [[a v] node]
@@ -152,10 +178,19 @@
       (node 1 tree [])
       ;; Resolve after containment so forward links and cycles share the original entity.
       (doseq [[e a key] pending]
-        (if-let [target (.get identities key)]
-          (emit! e a target)
-          (throw (ex-info "Unknown identity" {:attribute a :key key}))))
-      {:schema schema (if datom :datoms :tx-data) (vec facts)})))
+        (if content?
+          (.add facts [:db/add (- e) a [identity-key key]])
+          (if-let [target (.get identities key)]
+            (emit! e a target)
+            (throw (ex-info "Unknown identity" {:attribute a :key key})))))
+      {:schema schema
+       (if datom :datoms :tx-data)
+       (if content?
+         ;; Resolve named subjects and containment edges as well as declared
+         ;; links. Anonymous children keep their transaction-local tempids.
+         (into [] (for [[op e a v] facts :when (not= a identity-key)]
+                    [op (get named e e) a (if (refs a) (get named v v) v)]))
+         (vec facts))})))
 
 (defn read-tree
   "Reconstruct EDN from a schema, [entity attribute value] triples and root id."

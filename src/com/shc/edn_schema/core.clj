@@ -256,6 +256,18 @@
      (graph/prepare data options)
      (prepare-objects data options))))
 
+(defn prepare-identities
+  "Prepare identity assertions and cumulative schema. Carry only :inference
+   from the previous batch. Commit every identity batch before any content."
+  ([data options] (prepare-identities data options nil))
+  ([data options inference] (graph/prepare-identities data options inference)))
+
+(defn prepare-content
+  "Prepare transaction data against already asserted identities using lookup
+   refs. Supply the final :inference when importing multiple batches."
+  ([data options] (prepare-content data options nil))
+  ([data options inference] (graph/prepare data options true inference)))
+
 (defn read-tree
   "Read a graph from triples and the entity id of its root."
   [schema triples root]

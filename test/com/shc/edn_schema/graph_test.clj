@@ -67,3 +67,29 @@
                                                       :reference-attributes #{:link}
                                                       :reference? list? :datom vector})]
     (is (= tree (schema/read-tree schema datoms 1)))))
+
+(deftest split-graph-transactions
+  (let [opts {:identity-key :id :reference-attributes #{:next :friends}}
+        a [{:id :a :next :b :name "A" :mixed 9 :friends #{:a :b}}]
+        b [{:id :b :next :a :name "B" :mixed [3 4]}]
+        first-pass (schema/prepare-identities a opts)
+        second-pass (schema/prepare-identities b opts (:inference first-pass))
+        {:keys [schema tx-data]} (schema/prepare-content a opts (:inference second-pass))
+        facts (set tx-data)]
+    (is (= [[:db/add -1 :id :a]] (:tx-data first-pass)))
+    (is (= [[:db/add -1 :id :b]] (:tx-data second-pass)))
+    (is (= schema (:schema (schema/prepare (into a b) opts))))
+    (is (facts [:db/add -1 :schema/items [:id :a]]))
+    (is (facts [:db/add [:id :a] :name "A"]))
+    (is (facts [:db/add [:id :a] :next [:id :b]]))
+    (is (facts [:db/add [:id :a] :friends [:id :a]]))
+    (is (facts [:db/add [:id :a] :friends [:id :b]]))
+    (is (some #(= :schema/value (nth % 2)) tx-data))
+    (is (not-any? #(= :id (nth % 2)) tx-data))
+    (is (thrown? clojure.lang.ExceptionInfo (schema/prepare a opts)))
+    (is (thrown? clojure.lang.ExceptionInfo (schema/prepare-identities (into a a) opts)))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (schema/prepare-identities {:friends :b} opts (:inference first-pass))))
+    (doseq [prepare [schema/prepare-identities schema/prepare-content]]
+      (is (thrown? clojure.lang.ExceptionInfo (prepare a (assoc opts :datom vector))))
+      (is (thrown? clojure.lang.ExceptionInfo (prepare a {}))))))
